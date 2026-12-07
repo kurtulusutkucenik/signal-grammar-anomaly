@@ -1,10 +1,11 @@
 function test_all()
-% TEST_ALL  Phase-1/2/3 unit, schema, determinism, physical, ECCM and grammar tests.
+% TEST_ALL  Phase-1/2/3/4 unit, schema, determinism, physical, ECCM, grammar,
+%           CLI and headless-report tests.
 %
 %   Run from the repository root:
 %       make test
 %   or directly:
-%       octave --no-gui --quiet --eval "addpath('config'); addpath('lib'); addpath('tests'); test_all"
+%       octave --no-gui --quiet --eval "addpath('config'); addpath('lib'); addpath('tools'); addpath('tests'); test_all"
 %
 %   Every test throws on failure; the runner reports a PASS/FAIL line per
 %   test, a summary, and exits with a non-zero error identifier if any test
@@ -13,6 +14,7 @@ function test_all()
   root = fileparts(fileparts(mfilename('fullpath')));
   addpath(fullfile(root, 'config'));
   addpath(fullfile(root, 'lib'));
+  addpath(fullfile(root, 'tools'));
 
   cfg = default_cfg();
   tests = {@t_config, @t_schema, @t_determinism, @t_fhss, ...
@@ -23,7 +25,9 @@ function test_all()
            @t_eccm_spot, @t_eccm_sweep, @t_eccm_no_false_alarm, ...
            @t_eccm_validation, @t_grammar_sax_markov, ...
            @t_grammar_nominal, @t_grammar_spoofing, @t_grammar_replay, ...
-           @t_grammar_jamming_guard, @t_grammar_validation};
+           @t_grammar_jamming_guard, @t_grammar_validation, ...
+           @t_cli_simulate_detect, @t_cli_verify, @t_cli_stream, ...
+           @t_cli_headless_graphics};
   names = {'config defaults & validation', ...
            'nominal telemetry schema', ...
            'deterministic (scenario, seed)', ...
@@ -51,12 +55,16 @@ function test_all()
            'grammar spoofing: classify & localize', ...
            'grammar replay: classify & localize', ...
            'grammar jamming: no spoof/replay alarm', ...
-           'grammar invalid input handling'};
+           'grammar invalid input handling', ...
+           'CLI simulate -> detect JSONL bridge + PNG', ...
+           'CLI verify all six scenarios', ...
+           'CLI stream one-line telemetry', ...
+           'headless graphics defaults'};
 
   ntests = numel(tests);
   failures = 0;
   t_start = tic;
-  fprintf('\n=== signal-grammar-anomaly: Phase 1 + Phase 2 + Phase 3 test suite ===\n');
+  fprintf('\n=== signal-grammar-anomaly: Phase 1 + Phase 2 + Phase 3 + Phase 4 test suite ===\n');
   fprintf('Octave %s | fs=%g Hz | duration=%g s | seed=%d\n\n', ...
           version(), cfg.sim.fs, cfg.sim.duration_s, cfg.sim.seed);
 
@@ -77,7 +85,7 @@ function test_all()
   fprintf('\n--- %d/%d passed, %d failed, total %.2f s ---\n\n', ...
           ntests - failures, ntests, failures, toc(t_start));
   if failures > 0
-    error('test_all:failed', '%d of %d Phase 1/2/3 tests failed.', ...
+    error('test_all:failed', '%d of %d Phase 1/2/3/4 tests failed.', ...
           failures, ntests);
   end
 end
@@ -1048,6 +1056,156 @@ function t_grammar_validation(cfg)
 end
 
 % -------------------------------------------------------------------------
+function t_cli_simulate_detect(cfg)
+% End-to-end JSONL bridge: simulator frame export -> offline detector + PNG.
+  tmp = tempname();
+  mkdir(tmp);
+  cleanup = onCleanup(@() remove_tree(tmp)); %#ok<NASGU>
+  frames = fullfile(tmp, 'spoof_frames.jsonl');
+  report = fullfile(tmp, 'spoof_report.jsonl');
+  png = fullfile(tmp, 'eccm_report.png');
+  seed = 1337;
+
+  sim = cli_eccm('simulate', '--scenario', 'telemetry_spoofing', ...
+                 '--seed', num2str(seed), '--out', frames);
+  check(exist(frames, 'file') == 2, 'CLI simulate did not create JSONL.');
+  lines = jsonl_lines(frames);
+  expected_frames = round(cfg.sim.duration_s*cfg.sim.fs);
+  check(numel(lines) == expected_frames, ...
+        'CLI simulate wrote the wrong number of frames.');
+  check(sim.n_frames == expected_frames, ...
+        'CLI simulate returned an inconsistent frame count.');
+
+  first = jsondecode(lines{1});
+  check(strcmp(first.schema, 'signal-grammar.telemetry/1.0'), ...
+        'Frame JSONL schema tag is missing.');
+  check(strcmp(first.record_type, 'telemetry'), ...
+        'Frame record_type must be telemetry.');
+  check(first.frame_id == 1, 'Frame IDs must start at one.');
+  check(isfield(first, 'sensors') && ...
+        isfield(first.sensors, 'acs712_current_a') && ...
+        isfield(first.sensors, 'hall_rpm'), ...
+        'Hardware ACS712/Hall aliases are missing from frame JSONL.');
+  check(isfield(first, 'rf') && isfield(first.rf, 'channel_index') && ...
+        isfield(first.rf, 'snr_db') && isfield(first.rf, 'packet_ok'), ...
+        'Hardware NRF24L01 RF fields are missing from frame JSONL.');
+
+  det = cli_eccm('detect', '--input', frames, '--out', report, ...
+                 '--plot', png);
+  check(exist(report, 'file') == 2, 'CLI detect did not create the report.');
+  check(exist(png, 'file') == 2, 'CLI detect did not create the PNG.');
+  check(det.n_skipped == 0, 'Detect skipped valid simulator lines.');
+
+  report_lines = jsonl_lines(report);
+  check(numel(report_lines) >= 1, 'Detect report is empty.');
+  summary = jsondecode(report_lines{1});
+  check(strcmp(summary.schema, 'signal-grammar.telemetry/1.0'), ...
+        'Report schema tag is missing.');
+  check(strcmp(summary.record_type, 'summary'), ...
+        'First report line must be a summary.');
+  check(logical(summary.detections.attack.detected), ...
+        'Detect did not flag the spoofing attack.');
+  check(strcmp(summary.detections.attack.type, 'telemetry_spoofing'), ...
+        'Detect returned the wrong spoofing type.');
+  check(~logical(summary.detections.jamming.detected), ...
+        'Spoofing input produced a jamming false alarm.');
+
+  event_found = false;
+  for k = 2:numel(report_lines)
+    event = jsondecode(report_lines{k});
+    if strcmp(event.record_type, 'event')
+      event_found = true;
+      check(strcmp(event.event_type, 'telemetry_spoofing'), ...
+            'Spoofing event has the wrong event_type.');
+      check(event.end_s > event.start_s, ...
+            'Spoofing event window is not positive.');
+    end
+  end
+  check(event_found, 'Detect did not emit an event record for the attack.');
+
+  info = png_info(png);
+  check(info.bytes > 10000, 'Headless PNG is suspiciously small.');
+  check(info.width >= 1000 && info.height >= 800, ...
+        'Headless PNG is not high resolution.');
+end
+
+% -------------------------------------------------------------------------
+function t_cli_verify(cfg)
+% The CLI must validate all six scenarios and emit one schema record each.
+  tmp = tempname();
+  mkdir(tmp);
+  cleanup = onCleanup(@() remove_tree(tmp)); %#ok<NASGU>
+  out = fullfile(tmp, 'verify.jsonl');
+
+  res = cli_eccm('verify', '--seed', '1337', '--out', out);
+  check(logical(res.passed), 'CLI verify returned a failing status.');
+  lines = jsonl_lines(out);
+  check(numel(lines) == numel(cfg.scenarios), ...
+        'CLI verify must write one record per scenario.');
+
+  seen = cell(1, numel(lines));
+  for k = 1:numel(lines)
+    rec = jsondecode(lines{k});
+    check(strcmp(rec.schema, 'signal-grammar.telemetry/1.0'), ...
+          'Verify record schema tag is missing.');
+    check(strcmp(rec.record_type, 'summary'), ...
+          'Verify records must be summaries.');
+    check(logical(rec.verification.passed), ...
+          sprintf('Verify record %s failed.', rec.scenario));
+    seen{k} = rec.scenario;
+  end
+  for k = 1:numel(cfg.scenarios)
+    check(any(strcmp(seen, cfg.scenarios{k})), ...
+          sprintf('Verify did not cover %s.', cfg.scenarios{k}));
+  end
+end
+
+% -------------------------------------------------------------------------
+function t_cli_stream(cfg) %#ok<INUSD>
+% Stream must put exactly one standard telemetry JSON line on stdout.
+  text = evalc(['cli_eccm(''stream'', ''--scenario'', ''replay_attack'', ' ...
+                '''--seed'', ''1337'');']);
+  lines = nonempty_lines(text);
+  check(numel(lines) == 1, ...
+        'CLI stream must print exactly one JSONL line.');
+  rec = jsondecode(lines{1});
+  check(strcmp(rec.schema, 'signal-grammar.telemetry/1.0'), ...
+        'Stream schema tag is missing.');
+  check(strcmp(rec.record_type, 'telemetry'), ...
+        'Stream record_type must be telemetry.');
+  check(strcmp(rec.source, 'cli_eccm.stream'), ...
+        'Stream source tag is incorrect.');
+  check(strcmp(rec.scenario, 'replay_attack'), ...
+        'Stream scenario is incorrect.');
+  check(logical(rec.detections.attack.detected), ...
+        'Stream did not expose the replay attack.');
+  check(strcmp(rec.detections.attack.type, 'replay_attack'), ...
+        'Stream returned the wrong attack type.');
+end
+
+% -------------------------------------------------------------------------
+function t_cli_headless_graphics(cfg) %#ok<INUSD>
+  state = configure_headless_graphics();
+  check(isstruct(state) && isfield(state, 'headless') && ...
+        isfield(state, 'toolkit') && isfield(state, 'font'), ...
+        'Headless graphics state is incomplete.');
+
+  ci = lower(strtrim(getenv('CI')));
+  expected = isempty(strtrim(getenv('DISPLAY'))) || ...
+             any(strcmp(ci, {'1', 'true', 'yes', 'on'}));
+  check(logical(state.headless) == expected, ...
+        'Headless detection does not match DISPLAY/CI.');
+  if expected
+    check(strcmpi(state.toolkit, 'gnuplot'), ...
+          'Headless mode must select the gnuplot toolkit.');
+    check(strcmp(get(0, 'defaultaxesfontname'), 'DejaVu Sans'), ...
+          'Headless mode must select DejaVu Sans.');
+    check(strcmp(get(0, 'defaultfigurevisible'), 'off'), ...
+          'Headless mode must hide new figures.');
+  end
+end
+
+% -------------------------------------------------------------------------
 % Helpers
 % -------------------------------------------------------------------------
 function res = get_detector(cfg, scenario, use_eccm)
@@ -1122,6 +1280,47 @@ end
 function check(condition, message)
   if ~condition
     error('test_all:checkFailed', '%s', message);
+  end
+end
+
+% -------------------------------------------------------------------------
+function lines = jsonl_lines(path)
+  if exist(path, 'file') ~= 2
+    error('test_all:missingFile', 'Expected JSONL file: %s', path);
+  end
+  lines = nonempty_lines(fileread(path));
+end
+
+% -------------------------------------------------------------------------
+function lines = nonempty_lines(text)
+  raw = strsplit(text, sprintf('\n'));
+  lines = raw(~cellfun(@isempty, strtrim(raw)));
+end
+
+% -------------------------------------------------------------------------
+function remove_tree(path)
+  if exist(path, 'dir') == 7
+    rmdir(path, 's');
+  end
+end
+
+% -------------------------------------------------------------------------
+function info = png_info(path)
+  d = dir(path);
+  info = struct('bytes', d.bytes, 'width', 0, 'height', 0);
+  fid = fopen(path, 'r');
+  if fid < 0
+    error('test_all:missingFile', 'Could not open PNG: %s', path);
+  end
+  cleanup = onCleanup(@() fclose(fid)); %#ok<NASGU>
+  magic = fread(fid, 8, 'uint8')';
+  expected = [137, 80, 78, 71, 13, 10, 26, 10];
+  check(isequal(magic, expected), 'Output does not have a PNG signature.');
+  fseek(fid, 16, 'bof');
+  hdr = fread(fid, 8, 'uint8')';
+  if numel(hdr) == 8
+    info.width = hdr(1)*2^24 + hdr(2)*2^16 + hdr(3)*2^8 + hdr(4);
+    info.height = hdr(5)*2^24 + hdr(6)*2^16 + hdr(7)*2^8 + hdr(8);
   end
 end
 
