@@ -95,7 +95,7 @@ signal-grammar-anomaly/
 │   ├── eccm_fhss.m                # Faz 2
 │   └── grammar_detector.m         # Faz 3
 ├── tests/
-│   └── test_all.m                 # Faz 1 (ilerleyen fazlarda genişler)
+│   └── test_all.m                 # Faz 1+2 (ilerleyen fazlarda genişler)
 ├── tools/
 │   └── cli_eccm.m                 # Faz 4
 ├── analysis/
@@ -129,6 +129,7 @@ Başlıca alanlar:
 | Saldırı | `attack.*` | 5 saldırı vektörünün tüm parametreleri |
 | Gramer | `grammar.sax_alphabet`, `paa_segments`, `ngram_order`, `word_window_s` | 6, 8, 3, 2 s (Faz 3) |
 | Eşikler | `thresholds.snr_min_db`, `jsr_warn_db`, `jsr_jam_db`, `surprise_warn`, `fpr_target` | JSR/SNR ve tespit eşikleri |
+| ECCM | `eccm.fixed_channel`, `est_window_hops`, `recovery_hops`, `min_active_channels`, `classifier_*`, `barrage_spread_ratio`, `sweep_stability_max`, `sweep_drift_ch_per_s` | Faz 2 karaliste, zarif bozunum ve jammer sınıflandırma parametreleri |
 
 Doğrulama; ISM bandı taşmasını (`2.400–2.4835 GHz`), fiziksel sabitlerin
 pozitifliğini, SAX alfabe boyutunu, eşik sıralamasını ve saldırı kanal
@@ -245,25 +246,39 @@ notes, seed, fs, n_samples, attack_window_s / attack_start_s / attack_end_s
 
 **Dosya:** `lib/eccm_fhss.m`
 
-- **Deterministik atlama:** LFSR/PRNG tabanlı kanal dizisi; `synth_telemetry`
-  permütasyon dizisiyle aynı tohum sözleşmesini paylaşır.
-- **Kanal takibi:** kanal başına üstel hareketli ortalama SNR ve PER; kısa
-  pencere paket kayıp sayacı.
+- **Kanal takibi:** Her hop yalnızca o an gözlenen kanalın SNR/JSR/PER değerini
+  `est_window_hops` ziyaretlik **nedensel** hareketli ortalamaya yazar; ilk
+  değerler temiz prior'dır, gelecek bilgisi kullanılmaz.
 - **Adaptive Blacklisting:** `JSR > jsr_jam_db` veya `SNR < snr_min_db` olan
-  kanallar `blacklist_hold_hops` boyunca karantinaya alınır; iyileşen kanallar
-  otomatik geri döner. Karaliste tüm kanalları kapsayamaz (barrage'da güvenli
-  geri dönüş kuralı).
-- **Karşılaştırma:** sabit frekans, standart FHSS ve adaptive blacklisted FHSS
-  için PDR; aynı bozucu altında adil kıyas.
-- **Sınıflandırma:** `none`, `barrage`, `spot`, `sweep`. Öznitelikler: bozulan
-  kanal oranı, JSR tepe/medyan oranı, kanal korelasyonu, zaman içinde bozulan
-  kanal kümesinin kararlılığı.
-- **Çıktı:** seçilen kanal dizisi, blacklist matrisi, kanal istatistikleri,
-  sınıf etiketi ve güven skoru.
+  kanal `recovery_hops` boyunca karantinaya alınır; son ihlalden sonra geri
+  sayım başlar ve iyileşen kanal otomatik döner. `raw_blacklist_mask` ham
+  ihlalleri, `blacklist_mask` zarif bozunum uygulanmış nihai karalisteyi taşır.
+- **Zarif bozunum:** Aktif kanal sayısı `min_active_channels` altına düşerse
+  karantinadaki en iyi SNR/JSR skorlu kanallar geri alınır. Adaptive alıcı her
+  karede yalnız aktif kanallar arasından en yüksek tahmini SNR'lı kanalı seçer;
+  böylece barrage altında bile teslim edilebilir kanal havuzu korunur.
+- **Adil PDR karşılaştırması:** Üç mimari de aynı nedensel `per_est` matrisi
+  üzerinden skorlanır. `pdr_fixed` senaryodaki **en kötü sabit kanal**
+  (muhafazakâr sabit-frekans baseline; `pdr_fixed_configured` özellikle
+  `eccm.fixed_channel`), `pdr_fhss` gözlenen kör FHSS kanalı, `pdr_adaptive`
+  seçilen kanal üzerinden hesaplanır. `pdr_observed` gerçek link PDR'sidir.
+- **Sınıflandırma:** `raw_blacklist_mask` üzerinden any-hit işareti
+  `classifier_window_s` ile düzleştirilir. Öznitelikler: spektral yayılım
+  oranı, bant birleşim oranı, zaman-frekans korelasyonu, bozulan kümenin
+  kararlılığı ve JSR-ağırlıklı merkezin ortalama mutlak kayması [kanal/s].
+  Deterministik kural: yayılım > `barrage_spread_ratio` ise `barrage`; kayma >
+  `sweep_drift_ch_per_s` veya kararlılık < `sweep_stability_max` ise `sweep`;
+  aksi hâlde `spot`. Yeterli kanıt yoksa `none`.
+- **Çıktı:** seçilen kanal dizisi, karaliste/aktif maskeleri, kanal başına
+  SNR/JSR/PER tahminleri, üç mimarinin PDR/etkin SNR özetleri, jammer tipi,
+  güven skoru, tespit penceresi ve sınıflandırıcı öznitelikleri.
 
-**Kabul:** Barrage altında adaptive PDR > standart FHSS > sabit frekans;
-spot/sweep sınıflandırma doğruluğu > %90; karaliste nedeniyle hiçbir zaman
-teslim edilebilir kanal kalmaz.
+**Kabul:** Spot, sweep ve barrage altında
+`pdr_adaptive > pdr_fhss > pdr_fixed`; nominal, spoofing ve replay için
+`jammer_detected == false`; aktif kanal sayısı hiçbir zaman
+`min_active_channels` altına düşmez; jammer bitince karaliste cooldown sonunda
+temizlenir; aynı telemetri/config bit düzeyinde aynı sonucu üretir. Bu
+kriterler `tests/test_all.m` içindeki 22 testle doğrulanır.
 
 ## 6. Faz 3 — Fiziksel Rezidüel + SAX Sembolik Gramer & Spoofing Dedektörü
 
@@ -322,7 +337,7 @@ octave --no-gui --quiet --eval "cli_eccm('stream', '--port', '/dev/ttyUSB0', '--
 ## 9. Komutlar ve Tekrarlanabilirlik
 
 ```bash
-make test     # Faz 1 birim + fiziksel tutarlılık testleri (octave --no-gui)
+make test     # Faz 1 fizik/telemetri + Faz 2 ECCM testleri (octave --no-gui)
 make clean    # results/, octave-workspace ve geçici dosyaları siler
 ```
 
