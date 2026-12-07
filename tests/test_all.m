@@ -1,0 +1,557 @@
+function test_all()
+% TEST_ALL  Phase-1 unit, schema, determinism and physical consistency tests.
+%
+%   Run from the repository root:
+%       make test
+%   or directly:
+%       octave --no-gui --quiet --eval "addpath('config'); addpath('lib'); addpath('tests'); test_all"
+%
+%   Every test throws on failure; the runner reports a PASS/FAIL line per
+%   test, a summary, and exits with a non-zero error identifier if any test
+%   fails (so CI and `make test` fail correctly).
+
+  root = fileparts(fileparts(mfilename('fullpath')));
+  addpath(fullfile(root, 'config'));
+  addpath(fullfile(root, 'lib'));
+
+  cfg = default_cfg();
+  tests = {@t_config, @t_schema, @t_determinism, @t_fhss, ...
+           @t_electrical, @t_mechanical, @t_thrust, @t_energy, ...
+           @t_barrage, @t_spot, @t_sweep, @t_spoofing, @t_replay, ...
+           @t_all_scenarios, @t_error_handling};
+  names = {'config defaults & validation', ...
+           'nominal telemetry schema', ...
+           'deterministic (scenario, seed)', ...
+           'FHSS permutation plan', ...
+           'electrical KVL consistency', ...
+           'mechanical torque/acceleration residual', ...
+           'thrust-driven altitude physics', ...
+           'energy / efficiency plausibility', ...
+           'barrage jamming signature', ...
+           'spot jamming localization', ...
+           'sweep jamming localization', ...
+           'telemetry spoofing injection', ...
+           'replay attack corruption', ...
+           'all six scenarios produce finite data', ...
+           'error handling for invalid inputs'};
+
+  ntests = numel(tests);
+  failures = 0;
+  t_start = tic;
+  fprintf('\n=== signal-grammar-anomaly: Phase 1 test suite ===\n');
+  fprintf('Octave %s | fs=%g Hz | duration=%g s | seed=%d\n\n', ...
+          version(), cfg.sim.fs, cfg.sim.duration_s, cfg.sim.seed);
+
+  for k = 1:ntests
+    t0 = tic;
+    try
+      feval(tests{k}, cfg);
+      fprintf('  [PASS] %2d/%2d %-44s %6.2f s\n', ...
+              k, ntests, names{k}, toc(t0));
+    catch err
+      failures = failures + 1;
+      fprintf('  [FAIL] %2d/%2d %-44s %6.2f s\n', ...
+              k, ntests, names{k}, toc(t0));
+      fprintf('         -> %s\n', err.message);
+    end
+  end
+
+  fprintf('\n--- %d/%d passed, %d failed, total %.2f s ---\n\n', ...
+          ntests - failures, ntests, failures, toc(t_start));
+  if failures > 0
+    error('test_all:failed', '%d of %d Phase-1 tests failed.', ...
+          failures, ntests);
+  end
+end
+
+% -------------------------------------------------------------------------
+function t_config(cfg)
+  check(cfg.fhss.n_channels == 32, 'Expected the 32-channel NRF24L01 plan.');
+  upper_hz = cfg.fhss.base_freq_hz + ...
+             (cfg.fhss.n_channels - 1)*cfg.fhss.channel_spacing_hz;
+  check(upper_hz <= 2.4835e9, 'FHSS plan exceeds the 2.4 GHz ISM upper edge.');
+  check(cfg.fhss.base_freq_hz >= 2.400e9, 'FHSS base is below 2.4 GHz.');
+  check(abs(cfg.fhss.channel_spacing_hz - 1e6) < 1, ...
+        'Expected 1 MHz channel spacing.');
+  check(numel(cfg.scenarios) == 6, 'Expected 6 scenarios (1 nominal + 5 attacks).');
+  check(cfg.grammar.sax_alphabet == 6, 'Expected SAX alphabet size 6.');
+  check(cfg.grammar.paa_segments >= 2 && cfg.grammar.ngram_order >= 2, ...
+        'Grammar configuration is not usable.');
+  check(cfg.thresholds.snr_min_db < cfg.radio.baseline_snr_db, ...
+        'SNR threshold must be below baseline SNR.');
+  check(cfg.thresholds.jsr_warn_db < cfg.thresholds.jsr_jam_db, ...
+        'JSR thresholds are not ordered.');
+  check(cfg.actuator.J > 0 && cfg.actuator.K_t > 0 && cfg.actuator.R > 0, ...
+        'Actuator constants must be positive.');
+  check(cfg.actuator.mass_kg > 0 && cfg.actuator.K_thrust > 0, ...
+        'Thrust model constants must be positive.');
+
+  c2 = default_cfg(struct('sim', struct('seed', 42)));
+  check(c2.sim.seed == 42 && c2.sim.duration_s == cfg.sim.duration_s, ...
+        'Recursive override merge failed.');
+
+  c3 = default_cfg(struct('sim', struct('duration_s', 8, 'fs', 200), ...
+                          'fhss', struct('hop_rate_hz', 200), ...
+                          'attack', struct('window_s', [2 6], ...
+                                           'spoof_start_s', 3, ...
+                                           'replay_start_s', 2.5, ...
+                                           'replay_source_s', [1 2])));
+  check(c3.sim.duration_s == 8 && c3.sim.fs == 200 && ...
+        c3.fhss.hop_rate_hz == 200 && c3.attack.window_s(2) == 6, ...
+        'A coherent timing/rate override was not applied.');
+
+  caught = false;
+  try
+    default_cfg(struct('fhss', struct('hop_rate_hz', 50)));
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
+  end
+  check(caught, 'Hop rate must match the telemetry frame rate.');
+
+  caught = false;
+  try
+    default_cfg(struct('attack', struct('replay_channel_shift', 2.5)));
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
+  end
+  check(caught, 'Non-integer replay channel shifts must be rejected.');
+
+  caught = false;
+  try
+    default_cfg(struct('fhss', struct('n_channels', 100)));
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
+  end
+  check(caught, 'An FHSS plan outside the ISM band must be rejected.');
+
+  caught = false;
+  try
+    default_cfg(42);
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidOverride');
+  end
+  check(caught, 'Non-struct overrides must be rejected.');
+end
+
+% -------------------------------------------------------------------------
+function t_schema(cfg)
+  [tm, truth] = get_tm(cfg, 'nominal');
+  N = round(cfg.sim.duration_s*cfg.sim.fs);
+  tm_fields = {'t', 'packet_time', 'frame_id', 'cmd_voltage_v', 'current_a', ...
+               'rpm', 'position_m', 'altitude_m', 'channel_index', ...
+               'hopped_freq_hz', 'snr_db', 'jsr_db', 'packet_ok', 'meta'};
+  truth_fields = {'scenario', 'attack_type', 'attacked', 'spoofed', ...
+                  'replayed', 'jammed', 'jammed_channels', 'jsr_db', ...
+                  'jammer_channels', 'channel_true', 'freq_true', ...
+                  'current_true', 'rpm_true', 'omega_true', ...
+                  'altitude_true', 'position_true'};
+  for k = 1:numel(tm_fields)
+    check(isfield(tm, tm_fields{k}), ...
+          sprintf('tm is missing field "%s".', tm_fields{k}));
+  end
+  for k = 1:numel(truth_fields)
+    check(isfield(truth, truth_fields{k}), ...
+          sprintf('truth is missing field "%s".', truth_fields{k}));
+  end
+  check(numel(tm.t) == N && numel(tm.rpm) == N, 'Unexpected sample count.');
+  check(isequal(size(tm.position_m), [N 3]), ...
+        'position_m must be N-by-3.');
+  numeric_fields = {'t', 'packet_time', 'cmd_voltage_v', 'current_a', 'rpm', ...
+                    'position_m', 'altitude_m', 'channel_index', ...
+                    'hopped_freq_hz', 'snr_db', 'jsr_db'};
+  for k = 1:numel(numeric_fields)
+    check(all(isfinite(tm.(numeric_fields{k})(:))), ...
+          sprintf('tm.%s contains non-finite values.', numeric_fields{k}));
+  end
+  check(all(ismember(tm.channel_index, 1:cfg.fhss.n_channels)), ...
+        'channel_index out of range.');
+  check(all(tm.channel_index == fix(tm.channel_index)), ...
+        'channel_index must be integer-valued.');
+  expected_freq = cfg.fhss.base_freq_hz + ...
+                  (tm.channel_index - 1)*cfg.fhss.channel_spacing_hz;
+  check(max(abs(tm.hopped_freq_hz - expected_freq)) < 1e-6, ...
+        'hopped_freq_hz does not match the channel plan.');
+  check(all(diff(tm.packet_time) > 0) && all(diff(tm.t) > 0), ...
+        'Nominal timestamps must be strictly increasing.');
+  check(max(abs(tm.packet_time - tm.t)) < 5e-3, ...
+        'Nominal TX jitter is unexpectedly large.');
+  check(mean(tm.packet_ok) > 0.97, 'Nominal PDR is too low.');
+  check(~any(truth.attacked) && ~any(truth.spoofed) && ~any(truth.replayed), ...
+        'Nominal data must not carry attack labels.');
+  check(strcmp(truth.attack_type, 'none'), 'Nominal attack_type must be none.');
+  check(~any(truth.jammed), 'Nominal data must not report jamming.');
+  check(strcmp(tm.meta.scenario, 'nominal') && tm.meta.seed == cfg.sim.seed, ...
+        'Telemetry meta does not match the request.');
+  check(numel(unique(tm.frame_id)) == N, 'frame_id must be unique.');
+end
+
+% -------------------------------------------------------------------------
+function t_determinism(cfg)
+  [tm_a, tr_a] = synth_telemetry(cfg, 'nominal', cfg.sim.seed);
+  [tm_b, tr_b] = synth_telemetry(cfg, 'nominal', cfg.sim.seed);
+  check(isequal(tm_a.current_a, tm_b.current_a) && ...
+        isequal(tm_a.rpm, tm_b.rpm) && ...
+        isequal(tm_a.position_m, tm_b.position_m) && ...
+        isequal(tm_a.channel_index, tm_b.channel_index) && ...
+        isequal(tm_a.packet_ok, tm_b.packet_ok) && ...
+        isequal(tr_a.current_true, tr_b.current_true), ...
+        'Same (scenario, seed) must be bit-for-bit deterministic.');
+  [tm_c, ~] = synth_telemetry(cfg, 'nominal', cfg.sim.seed + 1);
+  check(max(abs(tm_c.current_a - tm_a.current_a)) > 0.02, ...
+        'A different seed must change the sensor noise stream.');
+  check(~isequal(tm_c.channel_index, tm_a.channel_index), ...
+        'A different seed must change the FHSS permutation plan.');
+end
+
+% -------------------------------------------------------------------------
+function t_fhss(cfg)
+  [tm, truth] = get_tm(cfg, 'nominal');
+  n_ch = cfg.fhss.n_channels;
+  N = numel(tm.t);
+  n_blocks = floor(N/n_ch);
+  check(n_blocks >= 1, 'Scenario too short for a full FHSS block.');
+  for b = 1:min(n_blocks, 10)
+    blk = tm.channel_index((b-1)*n_ch + (1:n_ch));
+    check(numel(unique(blk)) == n_ch, ...
+          sprintf('FHSS block %d is not a full channel permutation.', b));
+  end
+  check(numel(unique(tm.channel_index)) == n_ch, ...
+        'Every FHSS channel must be visited at least once.');
+  check(isequal(tm.channel_index, truth.channel_true), ...
+        'Observed channel must match the true plan in nominal data.');
+  expected_freq = cfg.fhss.base_freq_hz + ...
+                  (tm.channel_index - 1)*cfg.fhss.channel_spacing_hz;
+  check(max(abs(tm.hopped_freq_hz - expected_freq)) < 1e-6, ...
+        'Frequency mapping is inconsistent.');
+  check(isequal(truth.freq_true(:), expected_freq(:)), ...
+        'truth.freq_true does not match the FHSS channel plan.');
+  [~, tr_b] = get_tm(cfg, 'barrage_jamming');
+  check(isequal(tr_b.channel_true, truth.channel_true), ...
+        'FHSS plan must be scenario-independent for the same seed.');
+end
+
+% -------------------------------------------------------------------------
+function t_electrical(cfg)
+  [tm, ~] = get_tm(cfg, 'nominal');
+  a = cfg.actuator;
+  omega = tm.rpm*2*pi/60;
+  v_est = a.R*tm.current_a + a.K_e*omega;
+  r = corr_coeff(v_est, tm.cmd_voltage_v);
+  check(r > 0.995, sprintf('R*i + K_e*omega vs v_cmd correlation %.4f too low.', r));
+  check(all(tm.current_a >= 0), 'ESC freewheeling current must stay >= 0.');
+  check(max(tm.current_a) < 40, 'Current exceeds a plausible ESC rating.');
+  check(min(tm.rpm) > 1000 && max(tm.rpm) < 12000, ...
+        'RPM is outside the modelled actuator envelope.');
+  check(all(tm.cmd_voltage_v >= a.v_min_v - 1e-9) && ...
+        all(tm.cmd_voltage_v <= a.v_max_v + 1e-9), ...
+        'Command voltage violates the ESC limits.');
+end
+
+
+% -------------------------------------------------------------------------
+function t_mechanical(cfg)
+  [tm_nom, ~] = get_tm(cfg, 'nominal');
+  r_nom = phys_residual(cfg, tm_nom);
+  check(r_nom.corr > 0.95, ...
+        sprintf('Nominal torque/acceleration correlation %.3f too low.', ...
+                r_nom.corr));
+  check(r_nom.rmse < 80, ...
+        sprintf('Nominal mechanical residual RMSE %.1f rad/s^2 too high.', ...
+                r_nom.rmse));
+
+  [tm_spf, truth] = get_tm(cfg, 'telemetry_spoofing');
+  r_spf = phys_residual(cfg, tm_spf);
+  check(r_spf.rmse > 5*r_nom.rmse, ...
+        sprintf('Spoofed residual (%.1f) not clearly above nominal (%.1f).', ...
+                r_spf.rmse, r_nom.rmse));
+  check(r_spf.corr < 0.8, ...
+        'Spoofed RPM must break the current/torque physical relation.');
+  check(any(truth.spoofed), 'Spoofing truth label is missing.');
+end
+
+% -------------------------------------------------------------------------
+function t_thrust(cfg)
+  [~, truth] = get_tm(cfg, 'nominal');
+  a = cfg.actuator;
+  dt = 1/cfg.sim.fs;
+  vz = [0; diff(truth.altitude_true)]/dt;
+  az = [0; diff(vz)]/dt;
+  az_pred = a.K_thrust*truth.omega_true.^2/a.mass_kg - a.g - ...
+            a.drag_vertical*vz;
+  r = corr_coeff(smooth9(az), smooth9(az_pred));
+  check(r > 0.98, ...
+        sprintf('Thrust/altitude acceleration correlation %.4f too low.', r));
+  residual = smooth9(az) - smooth9(az_pred);
+  rmse = sqrt(mean(residual.^2));
+  check(rmse < 0.5, ...
+        sprintf('Thrust/altitude acceleration RMSE %.3f m/s^2 too high.', rmse));
+  check(all(isfinite(truth.altitude_true)), 'Altitude contains non-finite values.');
+  alt_range = max(truth.altitude_true) - min(truth.altitude_true);
+  check(all(truth.altitude_true > 0) && alt_range > 0.2 && alt_range < 5, ...
+        'Altitude-hold dynamics are not in a plausible operating range.');
+end
+
+% -------------------------------------------------------------------------
+function t_energy(cfg)
+  [tm, truth] = get_tm(cfg, 'nominal');
+  a = cfg.actuator;
+  p_el = tm.cmd_voltage_v.*truth.current_true;
+  p_mech = a.K_t*truth.current_true.*truth.omega_true;
+  check(mean(p_el) > mean(p_mech) && mean(p_mech) > 0, ...
+        'Electrical power must exceed mechanical power.');
+  efficiency = mean(p_mech)/mean(p_el);
+  check(efficiency > 0.4 && efficiency < 0.95, ...
+        sprintf('Efficiency %.3f is not physically plausible.', efficiency));
+  check(mean(p_el >= p_mech - 1.0) > 0.99, ...
+        'Power balance is violated in more than 1% of samples.');
+  check(mean(truth.current_true) > 1, 'Average motor current is implausibly low.');
+end
+
+% -------------------------------------------------------------------------
+function t_barrage(cfg)
+  [tm, truth] = get_tm(cfg, 'barrage_jamming');
+  w = truth.attacked;
+  check(strcmp(truth.attack_type, 'barrage'), 'Wrong attack type label.');
+  check(any(w) && any(~w), 'Attack window must cover part of the scenario.');
+  drop_win = mean(~tm.packet_ok(w));
+  drop_out = mean(~tm.packet_ok(~w));
+  check(drop_win > 0.5, ...
+        sprintf('Barrage in-window drop rate %.3f too low.', drop_win));
+  check(drop_out < 0.05, ...
+        sprintf('Barrage leaks outside its window (drop %.3f).', drop_out));
+  check(mean(tm.snr_db(w)) < 12, 'Barrage did not collapse in-window SNR.');
+  check(mean(tm.snr_db(~w)) > 18, 'Out-of-window SNR degraded unexpectedly.');
+  check(all(truth.jammed(w)), 'All channels must be jammed during barrage.');
+  check(~any(truth.jammed(~w)), 'Jamming flag outside the barrage window.');
+  jam = truth.jammed_channels;
+  inside = jam(w, :);
+  check(all(inside(:)), 'Barrage channel mask is incomplete.');
+  jsr_win = truth.jsr_db(w, :);
+  check(median(jsr_win(:)) > 15, 'Barrage JSR values too low.');
+end
+
+
+% -------------------------------------------------------------------------
+function t_spot(cfg)
+  [tm, truth] = get_tm(cfg, 'spot_jamming');
+  spot = cfg.attack.spot_channels(:)';
+  w = truth.attacked;
+  check(strcmp(truth.attack_type, 'spot'), 'Wrong attack type label.');
+  on = w & ismember(tm.channel_index, spot);
+  off = w & ~on;
+  check(sum(on) > 20, 'Too few frames landed on the spot channels.');
+  check(sum(off) > 20, 'Too few clean frames inside the attack window.');
+  check(mean(~tm.packet_ok(on)) > 0.8, ...
+        'Spot-jammed channels must suffer heavy packet loss.');
+  check(mean(~tm.packet_ok(off)) < 0.05, ...
+        'Clean channels must not be affected by spot jamming.');
+  check(mean(tm.snr_db(on)) < 8, 'Spot-channel SNR did not collapse.');
+  check(mean(tm.snr_db(off)) > 18, 'Off-spot SNR degraded unexpectedly.');
+  jam = truth.jammed_channels;
+  others = setdiff(1:cfg.fhss.n_channels, spot);
+  check(all(all(jam(w, spot))), 'Spot truth mask misses an active channel.');
+  check(all(all(~jam(w, others))), 'Spot truth mask marks a clean channel.');
+  check(~any(any(jam(~w, :))), 'Spot jamming leaked outside its window.');
+end
+
+% -------------------------------------------------------------------------
+function t_sweep(cfg)
+  [tm, truth] = get_tm(cfg, 'sweep_jamming');
+  w = truth.attacked;
+  check(strcmp(truth.attack_type, 'sweep'), 'Wrong attack type label.');
+  [~, peak_ch] = max(truth.jsr_db, [], 2);
+  centers = truth.jammer_channels(w);
+  match = mean(abs(peak_ch(w) - centers) <= 1.5);
+  check(match > 0.9, ...
+        sprintf('Sweep center localization accuracy %.3f too low.', match));
+  check(numel(unique(round(centers))) > 5, ...
+        'Sweeper did not visit enough channels.');
+  check(all(centers >= 1 & centers <= cfg.fhss.n_channels), ...
+        'Sweep center left the FHSS band.');
+  distance = abs(tm.channel_index - truth.jammer_channels);
+  near = w & (distance <= 1);
+  check(sum(near) > 20, 'Too few frames near the sweep center.');
+  check(mean(~tm.packet_ok(near)) > 0.5, ...
+        'Frames near the sweep center must suffer packet loss.');
+  check(mean(~tm.packet_ok(~w)) < 0.05, ...
+        'Sweep jamming leaked outside its window.');
+  check(~any(any(truth.jammed_channels(~w, :))), ...
+        'Sweep truth mask outside the attack window.');
+end
+
+% -------------------------------------------------------------------------
+function t_spoofing(cfg)
+  [tm, truth] = get_tm(cfg, 'telemetry_spoofing');
+  w = truth.spoofed;
+  check(strcmp(truth.attack_type, 'spoofing'), 'Wrong attack type label.');
+  check(any(w), 'No spoofed samples were produced.');
+  check(~any(truth.spoofed(tm.t < cfg.attack.spoof_start_s)), ...
+        'Spoofing started before the configured time.');
+  rpm_error = abs(tm.rpm - truth.rpm_true);
+  check(median(rpm_error(w)) > 200, ...
+        'Injected RPM does not deviate enough from the true state.');
+  late = w & (tm.t > cfg.attack.spoof_start_s + 2);
+  alt_error = abs(tm.altitude_m(late) - truth.altitude_true(late));
+  check(median(alt_error) > 1.0, ...
+        'Injected GNSS altitude does not deviate enough.');
+  current_error = max(abs(tm.current_a - truth.current_true));
+  check(current_error < 0.2, ...
+        'Current sensor must remain physical during RPM/GNSS spoofing.');
+  check(mean(tm.packet_ok(w)) > 0.95, ...
+        'Spoofed frames should be delivered (attacker controls the feed).');
+  check(~any(truth.replayed), 'Spoofing must not set the replay label.');
+end
+
+% -------------------------------------------------------------------------
+function t_replay(cfg)
+  [tm, truth] = get_tm(cfg, 'replay_attack');
+  w = truth.replayed;
+  check(strcmp(truth.attack_type, 'replay'), 'Wrong attack type label.');
+  check(any(w), 'No replayed samples were produced.');
+  dt_pkt = diff(tm.packet_time);
+  check(any(dt_pkt <= 0), 'Replay must corrupt the timestamp monotonicity.');
+  check(any(dt_pkt == 0), 'Replay must duplicate at least one timestamp.');
+  mismatch = mean(tm.channel_index(w) ~= truth.channel_true(w));
+  check(mismatch > 0.5, ...
+        'Replayed channel order is not phase-shifted from the true plan.');
+  rpm_error = abs(tm.rpm(w) - truth.rpm_true(w));
+  check(median(rpm_error) > 50, ...
+        'Replayed payload is not stale relative to the true state.');
+  check(mean(tm.packet_ok(w)) > 0.95, ...
+        'Replay link should remain nominally deliverable.');
+
+  % The pre-attack recording must be exactly the nominal clean stream.
+  [tm_nom, ~] = get_tm(cfg, 'nominal');
+  rec = (tm.t >= cfg.attack.replay_source_s(1)) & ...
+        (tm.t <= cfg.attack.replay_source_s(2));
+  check(isequal(tm.current_a(rec), tm_nom.current_a(rec)) && ...
+        isequal(tm.rpm(rec), tm_nom.rpm(rec)) && ...
+        isequal(tm.position_m(rec,:), tm_nom.position_m(rec,:)), ...
+        'Replay recording window differs from the clean nominal stream.');
+
+  % Block reversal: first replayed sample equals the last sample of the
+  % first 0.5 s recording block.
+  block = max(1, round(cfg.attack.replay_block_s*cfg.sim.fs));
+  r0 = find(rec, 1);
+  k0 = find(w, 1);
+  check(abs(tm.rpm(k0) - tm_nom.rpm(r0 + block - 1)) < 1e-12, ...
+        'Replayed block is not phase-reversed as configured.');
+end
+
+
+% -------------------------------------------------------------------------
+function t_all_scenarios(cfg)
+  refN = round(cfg.sim.duration_s*cfg.sim.fs);
+  truth_numeric = {'jammer_channels', 'channel_true', 'rpm_true', ...
+                   'current_true', 'omega_true', 'altitude_true', ...
+                   'position_true', 'jsr_db', 'snr_db_matrix'};
+  for k = 1:numel(cfg.scenarios)
+    scenario = cfg.scenarios{k};
+    [tm, truth] = get_tm(cfg, scenario);
+    check(numel(tm.t) == refN, ...
+          sprintf('%s returned an unexpected sample count.', scenario));
+    check(isequal(size(truth.jammed_channels), [refN cfg.fhss.n_channels]), ...
+          sprintf('%s jammed_channels has the wrong shape.', scenario));
+    check(isequal(size(truth.position_true), [refN 3]), ...
+          sprintf('%s position_true has the wrong shape.', scenario));
+    for j = 1:numel(truth_numeric)
+      values = truth.(truth_numeric{j});
+      check(all(isfinite(values(:))), ...
+            sprintf('%s truth.%s has non-finite values.', ...
+                    scenario, truth_numeric{j}));
+    end
+    check(strcmp(truth.scenario, scenario), ...
+          sprintf('%s truth scenario label mismatch.', scenario));
+    check(isequal(truth.attacked, logical(truth.attacked)) && ...
+          isequal(truth.spoofed, logical(truth.spoofed)), ...
+          sprintf('%s truth labels must be logical.', scenario));
+  end
+end
+
+% -------------------------------------------------------------------------
+function t_error_handling(cfg)
+  caught = false;
+  try
+    synth_telemetry(cfg, 'not_a_scenario', cfg.sim.seed);
+  catch err
+    caught = strcmp(err.identifier, 'synth_telemetry:unknownScenario');
+  end
+  check(caught, 'Unknown scenarios must raise synth_telemetry:unknownScenario.');
+
+  caught = false;
+  try
+    synth_telemetry(cfg, 'nominal', -3);
+  catch err
+    caught = strcmp(err.identifier, 'synth_telemetry:invalidSeed');
+  end
+  check(caught, 'Negative seeds must raise synth_telemetry:invalidSeed.');
+end
+
+% -------------------------------------------------------------------------
+% Helpers
+% -------------------------------------------------------------------------
+function [tm, truth] = get_tm(cfg, scenario)
+% Generate each scenario once per (seed, fs, duration) for fast tests.
+  persistent keys tms truths
+  if isempty(keys)
+    keys = {};
+    tms = {};
+    truths = {};
+  end
+  key = sprintf('%s|%d|%.6f|%.6f', scenario, cfg.sim.seed, ...
+                cfg.sim.duration_s, cfg.sim.fs);
+  idx = find(strcmp(keys, key), 1);
+  if isempty(idx)
+    [tm, truth] = synth_telemetry(cfg, scenario, cfg.sim.seed);
+    keys{end+1} = key;
+    tms{end+1} = tm;
+    truths{end+1} = truth;
+  else
+    tm = tms{idx};
+    truth = truths{idx};
+  end
+end
+
+% -------------------------------------------------------------------------
+function check(condition, message)
+  if ~condition
+    error('test_all:checkFailed', '%s', message);
+  end
+end
+
+% -------------------------------------------------------------------------
+function r = corr_coeff(a, b)
+  a = a(:) - mean(a(:));
+  b = b(:) - mean(b(:));
+  denominator = sqrt(sum(a.^2)*sum(b.^2));
+  if denominator == 0
+    r = 0;
+  else
+    r = sum(a.*b)/denominator;
+  end
+end
+
+% -------------------------------------------------------------------------
+function y = smooth9(x)
+% Causal 9-sample moving average used to suppress derivative noise.
+  y = filter(ones(9,1)/9, 1, x);
+end
+
+% -------------------------------------------------------------------------
+function r = phys_residual(cfg, tm)
+% Residual between the measured angular acceleration and the torque predicted
+% from the measured current, i.e. the physical-consistency feature used by
+% the Phase-3 detector.
+  a = cfg.actuator;
+  dt = 1/cfg.sim.fs;
+  omega = tm.rpm*2*pi/60;
+  accel = [0; diff(omega)]/dt;
+  torque = a.K_t*tm.current_a;
+  accel_pred = (torque - a.b*omega - a.b_load*omega.*abs(omega) - ...
+                a.T_static*tanh(omega/a.omega_eps))/a.J;
+  residual = smooth9(accel) - smooth9(accel_pred);
+  r.rmse = sqrt(mean(residual.^2));
+  r.max_abs = max(abs(residual));
+  r.corr = corr_coeff(smooth9(accel), smooth9(accel_pred));
+end
+

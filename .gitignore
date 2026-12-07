@@ -1,0 +1,11 @@
+# Generated artefacts (make clean removes these)
+results/
+octave-workspace
+octave-workspace~
+*.asv
+*.tmp
+*.mat
+
+# Editor / OS noise
+.DS_Store
+*~
