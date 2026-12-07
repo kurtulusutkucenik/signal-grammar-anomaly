@@ -1,5 +1,5 @@
 function test_all()
-% TEST_ALL  Phase-1 unit, schema, determinism and physical consistency tests.
+% TEST_ALL  Phase-1/2/3 unit, schema, determinism, physical, ECCM and grammar tests.
 %
 %   Run from the repository root:
 %       make test
@@ -21,7 +21,9 @@ function test_all()
            @t_all_scenarios, @t_error_handling, ...
            @t_eccm_contract, @t_eccm_nominal, @t_eccm_barrage, ...
            @t_eccm_spot, @t_eccm_sweep, @t_eccm_no_false_alarm, ...
-           @t_eccm_validation};
+           @t_eccm_validation, @t_grammar_sax_markov, ...
+           @t_grammar_nominal, @t_grammar_spoofing, @t_grammar_replay, ...
+           @t_grammar_jamming_guard, @t_grammar_validation};
   names = {'config defaults & validation', ...
            'nominal telemetry schema', ...
            'deterministic (scenario, seed)', ...
@@ -43,12 +45,18 @@ function test_all()
            'ECCM spot: classification & adaptive gain', ...
            'ECCM sweep: drift classification & adaptive gain', ...
            'ECCM spoof/replay: no jamming false alarm', ...
-           'ECCM invalid telemetry handling'};
+           'ECCM invalid telemetry handling', ...
+           'grammar SAX & Markov transition model', ...
+           'grammar nominal: zero false alarms', ...
+           'grammar spoofing: classify & localize', ...
+           'grammar replay: classify & localize', ...
+           'grammar jamming: no spoof/replay alarm', ...
+           'grammar invalid input handling'};
 
   ntests = numel(tests);
   failures = 0;
   t_start = tic;
-  fprintf('\n=== signal-grammar-anomaly: Phase 1 + Phase 2 test suite ===\n');
+  fprintf('\n=== signal-grammar-anomaly: Phase 1 + Phase 2 + Phase 3 test suite ===\n');
   fprintf('Octave %s | fs=%g Hz | duration=%g s | seed=%d\n\n', ...
           version(), cfg.sim.fs, cfg.sim.duration_s, cfg.sim.seed);
 
@@ -69,7 +77,7 @@ function test_all()
   fprintf('\n--- %d/%d passed, %d failed, total %.2f s ---\n\n', ...
           ntests - failures, ntests, failures, toc(t_start));
   if failures > 0
-    error('test_all:failed', '%d of %d Phase 1/2 tests failed.', ...
+    error('test_all:failed', '%d of %d Phase 1/2/3 tests failed.', ...
           failures, ntests);
   end
 end
@@ -87,6 +95,26 @@ function t_config(cfg)
   check(cfg.grammar.sax_alphabet == 6, 'Expected SAX alphabet size 6.');
   check(cfg.grammar.paa_segments >= 2 && cfg.grammar.ngram_order >= 2, ...
         'Grammar configuration is not usable.');
+  check(cfg.grammar.window_hop_s > 0 && ...
+        cfg.grammar.window_hop_s < cfg.grammar.word_window_s, ...
+        'SAX hop must be positive and shorter than the word window.');
+  check(cfg.grammar.calibration_s >= ...
+        cfg.grammar.word_window_s + cfg.grammar.window_hop_s, ...
+        'Calibration window must contain at least one complete SAX word.');
+  check(cfg.grammar.laplace_alpha > 0 && ...
+        cfg.grammar.physical_warn_z > 0 && ...
+        cfg.grammar.surprise_warn > 0 && ...
+        cfg.grammar.anomaly_warn > 0, ...
+        'Grammar score thresholds must be positive.');
+  check(cfg.grammar.replay_stale_max_lag_s > ...
+        cfg.grammar.replay_stale_min_lag_s && ...
+        cfg.grammar.replay_stale_tol_lsb >= 0, ...
+        'Replay stale-payload configuration is invalid.');
+  check(cfg.grammar.replay_phase_fraction > 0 && ...
+        cfg.grammar.replay_phase_fraction <= 1 && ...
+        cfg.grammar.jamming_loss_fraction > 0 && ...
+        cfg.grammar.jamming_loss_fraction <= 1, ...
+        'Replay/jamming guard fractions must lie in (0, 1].');
   check(cfg.thresholds.snr_min_db < cfg.radio.baseline_snr_db, ...
         'SNR threshold must be below baseline SNR.');
   check(cfg.thresholds.jsr_warn_db < cfg.thresholds.jsr_jam_db, ...
@@ -160,6 +188,22 @@ function t_config(cfg)
     caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
   end
   check(caught, 'An out-of-range fixed ECCM channel must be rejected.');
+
+  caught = false;
+  try
+    default_cfg(struct('grammar', struct('sax_alphabet', 2)));
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
+  end
+  check(caught, 'A SAX alphabet smaller than three must be rejected.');
+
+  caught = false;
+  try
+    default_cfg(struct('grammar', struct('calibration_s', 0.5)));
+  catch err
+    caught = strcmp(err.identifier, 'default_cfg:invalidConfig');
+  end
+  check(caught, 'A calibration window shorter than one SAX word must be rejected.');
 
   caught = false;
   try
@@ -794,7 +838,243 @@ function t_eccm_validation(cfg)
 end
 
 % -------------------------------------------------------------------------
+function t_grammar_sax_markov(cfg)
+  [tm, ~] = get_tm(cfg, 'nominal');
+  res = grammar_detector(tm, cfg);
+  A = cfg.grammar.sax_alphabet;
+  paa = cfg.grammar.paa_segments;
+  nwin = numel(res.window_start_s);
+  check(numel(res.surprise_trace) == nwin && ...
+        numel(res.anomaly_score_trace) == nwin, ...
+        'SAX window and surprise traces must have matching lengths.');
+  check(isequal(size(res.sax.codes), [nwin, paa, 3]), ...
+        'SAX codes must be Nwin-by-PAA-by-3.');
+  check(all(res.sax.codes(:) >= 1) && all(res.sax.codes(:) <= A), ...
+        'SAX symbol indices must lie in the configured alphabet.');
+  check(size(res.sax.symbols, 2) == 3*paa && ...
+        all(res.sax.symbols(:) >= 'a') && ...
+        all(res.sax.symbols(:) <= char('a' + A - 1)), ...
+        'SAX character words must use the configured alphabet.');
+  check(numel(res.sax.breakpoints) == A - 1 && ...
+        all(diff(res.sax.breakpoints) > 0), ...
+        'Gaussian SAX cut points must be strictly increasing.');
+  check(numel(res.markov.counts) == cfg.grammar.ngram_order, ...
+        'The Markov model must contain one count table per context length.');
+  check(isequal(size(res.markov.counts{1}), [1, A]) && ...
+        isequal(size(res.markov.counts{2}), [A, A]), ...
+        'Unigram/bigram Markov count dimensions are wrong.');
+  if cfg.grammar.ngram_order >= 3
+    check(isequal(size(res.markov.counts{3}), [A^2, A]), ...
+          'Trigram Markov count dimensions are wrong.');
+  end
+  counts = res.markov.counts{2};
+  row = find(sum(counts, 2) > 0, 1);
+  check(~isempty(row), 'The calibration stream must populate bigrams.');
+  alpha = cfg.grammar.laplace_alpha;
+  p = (counts(row, :) + alpha) / ...
+      (sum(counts(row, :)) + alpha*A);
+  check(abs(sum(p) - 1) < 1e-12 && all(p > 0), ...
+        'Laplace-smoothed Markov rows must be valid probability vectors.');
+  check(all(isfinite(res.markov.log_probability)) && ...
+        all(res.markov.log_probability >= 0), ...
+        'Negated log-probabilities must be finite and non-negative.');
+  check(all(isfinite(res.surprise_trace)) && ...
+        all(isfinite(res.anomaly_score_trace)), ...
+        'Surprise and combined anomaly traces must be finite.');
+  res2 = grammar_detector(tm, cfg);
+  check(isequaln(res.attack_mask, res2.attack_mask) && ...
+        isequaln(res.surprise_trace, res2.surprise_trace), ...
+        'The grammar detector must be deterministic.');
+  res_e = grammar_detector(tm, cfg, get_eccm(cfg, 'nominal'));
+  check(~res_e.attack_detected && strcmp(res_e.attack_type, 'none'), ...
+        'The optional ECCM result must not create a nominal alarm.');
+end
+
+% -------------------------------------------------------------------------
+function t_grammar_nominal(cfg)
+  res = get_detector(cfg, 'nominal', false);
+  check(~res.attack_detected, 'Nominal telemetry must not trigger an alarm.');
+  check(strcmp(res.attack_type, 'none'), ...
+        'Nominal telemetry must be classified as none.');
+  check(all(isnan(res.anomaly_window_s)), ...
+        'A no-attack result must use a NaN anomaly window.');
+  check(res.confidence == 0, 'A no-attack result must have zero confidence.');
+  check(max(res.physical_score_trace) < cfg.grammar.physical_warn_z, ...
+        'Nominal physical residuals exceeded the warning threshold.');
+  check(max(res.surprise_trace) < ...
+        res.surprise_baseline + cfg.grammar.surprise_warn, ...
+        'Nominal symbolic surprise exceeded the warning threshold.');
+  check(max(res.anomaly_score_trace) < cfg.grammar.anomaly_warn, ...
+        'Nominal combined score exceeded the anomaly threshold.');
+end
+
+% -------------------------------------------------------------------------
+function t_grammar_spoofing(cfg)
+  [~, truth] = get_tm(cfg, 'telemetry_spoofing');
+  res = get_detector(cfg, 'telemetry_spoofing', false);
+  check(res.attack_detected, 'Telemetry spoofing must be detected.');
+  check(strcmp(res.attack_type, 'telemetry_spoofing'), ...
+        'Spoofing must be classified as telemetry_spoofing.');
+  expected = truth.attack_window_s;
+  check(abs(res.anomaly_window_s(1) - expected(1)) <= 0.5 && ...
+        abs(res.anomaly_window_s(2) - expected(2)) <= 0.5, ...
+        'Spoofing onset/end must be localized within +/-0.5 s.');
+  check(res.confidence >= 0.5, ...
+        'Spoofing confidence must exceed 0.5.');
+  check(max(res.physical_score_trace) > cfg.grammar.physical_warn_z, ...
+        'Spoofing must produce a physical-consistency residual peak.');
+  check(max(res.grammar_anomaly_trace) > 0.5, ...
+        'Spoofing must produce a SAX surprise peak.');
+  check(max(res.anomaly_score_trace) > cfg.grammar.anomaly_warn, ...
+        'Spoofing must exceed the combined anomaly threshold.');
+end
+
+% -------------------------------------------------------------------------
+function t_grammar_replay(cfg)
+  [~, truth] = get_tm(cfg, 'replay_attack');
+  res = get_detector(cfg, 'replay_attack', false);
+  check(res.attack_detected, 'Replay attack must be detected.');
+  check(strcmp(res.attack_type, 'replay_attack'), ...
+        'Replay must be classified as replay_attack.');
+  expected = truth.attack_window_s;
+  check(abs(res.anomaly_window_s(1) - expected(1)) <= 0.5 && ...
+        abs(res.anomaly_window_s(2) - expected(2)) <= 0.5, ...
+        'Replay onset/end must be localized within +/-0.5 s.');
+  check(res.confidence >= 0.5, 'Replay confidence must exceed 0.5.');
+  check(res.replay_evidence.timestamp_count >= ...
+        cfg.grammar.replay_min_timestamp_violations, ...
+        'Replay must expose a monotonic-timestamp violation.');
+  check(res.replay_evidence.phase_available && ...
+        res.replay_evidence.phase_fraction >= ...
+        cfg.grammar.replay_phase_fraction, ...
+        'Replay must expose an FHSS phase mismatch.');
+  check(res.replay_evidence.stale_fraction >= ...
+        cfg.grammar.replay_stale_fraction, ...
+        'Replay must expose delayed duplicate payloads.');
+end
+
+% -------------------------------------------------------------------------
+function t_grammar_jamming_guard(cfg)
+  scenarios = {'barrage_jamming', 'spot_jamming', 'sweep_jamming'};
+  expected_type = {'barrage', 'spot', 'sweep'};
+  for k = 1:numel(scenarios)
+    res_e = get_detector(cfg, scenarios{k}, true);
+    check(~res_e.attack_detected, sprintf( ...
+          '%s must not raise a spoofing/replay alarm.', scenarios{k}));
+    check(strcmp(res_e.attack_type, 'none'), sprintf( ...
+          '%s must be classified as none by the grammar detector.', ...
+          scenarios{k}));
+    check(res_e.jamming_context.detected && ...
+          strcmp(res_e.jamming_context.jammer_type, expected_type{k}), ...
+          sprintf('%s ECCM jamming context must be available to the detector.', ...
+                  scenarios{k}));
+
+    res_t = get_detector(cfg, scenarios{k}, false);
+    check(~res_t.attack_detected && strcmp(res_t.attack_type, 'none'), ...
+          sprintf('%s must not create an alarm without the ECCM pre-classifier.', ...
+                  scenarios{k}));
+  end
+end
+
+% -------------------------------------------------------------------------
+function t_grammar_validation(cfg)
+  caught = false;
+  try
+    grammar_detector(struct(), cfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidTelemetry');
+  end
+  check(caught, 'An empty telemetry struct must raise invalidTelemetry.');
+
+  [tm, ~] = get_tm(cfg, 'nominal');
+  caught = false;
+  try
+    bad = tm;
+    bad.position_m = bad.position_m(:, 1:2);
+    grammar_detector(bad, cfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidTelemetry');
+  end
+  check(caught, 'A non-N-by-3 position matrix must raise invalidTelemetry.');
+
+  caught = false;
+  try
+    bad = tm;
+    bad.t(10) = bad.t(9);
+    grammar_detector(bad, cfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidTelemetry');
+  end
+  check(caught, 'Non-monotonic sample time must raise invalidTelemetry.');
+
+  caught = false;
+  try
+    bad = tm;
+    bad.packet_ok = double(bad.packet_ok);
+    bad.packet_ok(1) = 5;
+    grammar_detector(bad, cfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidTelemetry');
+  end
+  check(caught, 'Non-binary packet flags must raise invalidTelemetry.');
+
+  caught = false;
+  try
+    badcfg = default_cfg();
+    badcfg.grammar.sax_alphabet = 2;
+    grammar_detector(tm, badcfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidConfig');
+  end
+  check(caught, 'An invalid SAX alphabet must raise invalidConfig.');
+
+  caught = false;
+  try
+    badcfg = default_cfg();
+    badcfg.grammar.calibration_s = 0.5;
+    grammar_detector(tm, badcfg);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidConfig');
+  end
+  check(caught, 'A too-short calibration window must raise invalidConfig.');
+
+  caught = false;
+  try
+    grammar_detector(tm, cfg, 42);
+  catch err
+    caught = strcmp(err.identifier, 'grammar_detector:invalidConfig');
+  end
+  check(caught, 'A non-struct ECCM result must raise invalidConfig.');
+end
+
+% -------------------------------------------------------------------------
 % Helpers
+% -------------------------------------------------------------------------
+function res = get_detector(cfg, scenario, use_eccm)
+% Evaluate the Phase-3 detector once per (scenario, seed, ECCM) combination.
+  persistent keys results
+  if isempty(keys)
+    keys = {};
+    results = {};
+  end
+  key = sprintf('%s|%d|%.6f|%.6f|%d', scenario, cfg.sim.seed, ...
+                cfg.sim.duration_s, cfg.sim.fs, logical(use_eccm));
+  idx = find(strcmp(keys, key), 1);
+  if isempty(idx)
+    [tm, ~] = get_tm(cfg, scenario);
+    if use_eccm
+      eccm_res = get_eccm(cfg, scenario);
+      res = grammar_detector(tm, cfg, eccm_res);
+    else
+      res = grammar_detector(tm, cfg);
+    end
+    keys{end+1} = key;
+    results{end+1} = res;
+  else
+    res = results{idx};
+  end
+end
+
 % -------------------------------------------------------------------------
 function res = get_eccm(cfg, scenario)
 % Evaluate the Phase-2 ECCM once per (scenario, seed, fs, duration).

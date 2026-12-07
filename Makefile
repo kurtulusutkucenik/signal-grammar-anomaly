@@ -1,7 +1,7 @@
 # signal-grammar-anomaly — GNU Octave build/verification entry points.
 #
-# Phase 1+2 targets:
-#   make test   run Phase 1 physics/telemetry + Phase 2 ECCM tests
+# Phase 1+2+3 targets:
+#   make test   run Phase 1 physics/telemetry + Phase 2 ECCM + Phase 3 grammar tests
 #   make clean  remove generated artefacts (results/, workspaces, temp files)
 
 SHELL := /bin/bash
@@ -18,7 +18,7 @@ all: test
 
 test:
 	@mkdir -p "$(RESULTS_DIR)"
-	@echo "==> Phase 1+2 tests ($(OCTAVE))"
+	@echo "==> Phase 1+2+3 tests ($(OCTAVE))"
 	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "$(TEST_CMD)"
 
 clean:
@@ -32,6 +32,6 @@ clean:
 
 help:
 	@echo "Targets:"
-	@echo "  test   Run the Phase 1+2 Octave test suite (default)"
+	@echo "  test   Run the Phase 1+2+3 Octave test suite (default)"
 	@echo "  clean  Remove results/, octave-workspace and temporary files"
 	@echo "  help   Show this message"
