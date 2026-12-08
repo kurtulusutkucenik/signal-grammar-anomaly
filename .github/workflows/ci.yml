@@ -1,0 +1,58 @@
+name: Octave CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Headless Octave validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Octave and headless graphics dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            octave \
+            octave-signal \
+            gnuplot-nox \
+            ghostscript \
+            fonts-freefont-otf \
+            fonts-dejavu-core
+
+      - name: Show toolchain versions
+        run: |
+          octave --version | head -n 2
+          gnuplot --version
+          gs --version
+
+      - name: Run unit and regression tests
+        run: make test
+
+      - name: Verify all six scenarios through JSONL
+        run: make verify
+
+      - name: Generate the four-panel demo report
+        run: make demo
+
+      - name: Run the Monte Carlo analysis
+        run: make analysis
+
+      - name: Validate generated PNG artefacts
+        run: |
+          set -e
+          test -s docs/images/eccm_report.png
+          test -s docs/images/monte-carlo-eccm.png
+          file docs/images/eccm_report.png | grep -q 'PNG image data'
+          file docs/images/monte-carlo-eccm.png | grep -q 'PNG image data'
+          test "$(stat -c%s docs/images/eccm_report.png)" -gt 50000
+          test "$(stat -c%s docs/images/monte-carlo-eccm.png)" -gt 20000
+          stat -c '%n %s bytes' \
+            docs/images/eccm_report.png \
+            docs/images/monte-carlo-eccm.png
